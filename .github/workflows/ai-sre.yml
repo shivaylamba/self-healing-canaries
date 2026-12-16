@@ -1,0 +1,39 @@
+# The AI SRE service: unit tests, then the failure benchmark against a real Dapr sidecar
+# (worker killed mid-investigation, MCP server down, restart while waiting for approval,
+# duplicate remediation). No cluster: daprd, placement and scheduler run as plain processes.
+name: ai-sre
+on:
+  push:
+    branches: [main]
+    paths: ["ai-sre/**", "platform/dapr/**", ".github/workflows/ai-sre.yml"]
+  pull_request:
+    paths: ["ai-sre/**", "platform/dapr/**", ".github/workflows/ai-sre.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+        cache: pip
+        cache-dependency-path: ai-sre/requirements.txt
+    - run: pip install -r ai-sre/requirements.txt pytest
+    - name: Unit tests
+      working-directory: ai-sre
+      run: python -m pytest -q tests
+    - name: Failure benchmark (Dapr engine)
+      run: |
+        ai-sre/bench/get-dapr.sh
+        python ai-sre/bench/bench.py --engine dapr
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: bench-results
+        path: ai-sre/bench/results.json
+        if-no-files-found: ignore

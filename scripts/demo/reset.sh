@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Back to the starting line: close demo PRs, restore apps/ + deploy/ on main to the
 # demo-baseline tag (via an admin-merged PR — no force-push), point staging at main,
-# clear the ledger.
+# clear the ledger and the workflow state.
 source "$(dirname "$0")/../lib.sh"
 need gh git kubectl
 cd "$ROOT"
@@ -42,5 +42,10 @@ for c in staging prod; do
   done
   kubectl argo rollouts --context "kind-$c" -n payments promote payment --full >/dev/null 2>&1 || true
 done
+# The ledger and the workflow state are on volumes now, so a restart no longer clears them.
+kubectl "${KSTG[@]}" -n ai-sre exec deploy/ai-sre -c ai-sre -- rm -f /data/ledger.db >/dev/null 2>&1 || true
+if [[ "$AI_SRE_ENGINE" == dapr ]]; then
+  kubectl "${KSTG[@]}" -n ai-sre exec deploy/workflow-state -- redis-cli FLUSHALL >/dev/null 2>&1 || true
+fi
 kubectl "${KSTG[@]}" -n ai-sre rollout restart deploy/ai-sre >/dev/null
 ok "reset. Re-run scripts/demo/prepare.sh to re-open the feature PR."

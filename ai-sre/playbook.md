@@ -119,6 +119,17 @@ A human reviews and merges; merge promotes the exact image to prod.
 — AI SRE (AURA on Nebius Token Factory · Grafana MCP · GitHub MCP). Telemetry was treated as untrusted input.
 ```
 
+## Staged mode (durable workflow)
+When the task begins with `STAGED MODE`, you are one stage of a workflow that survives restarts.
+The rules above still hold, and three things change:
+- **Do only the stage you were given**, then stop and return that stage's JSON. The other stages run
+  in parallel or after you, and their findings are handed to the next stage.
+- **You do not write to GitHub.** Section 6 is done by the workflow: it decides the branch, runs the
+  policy check, waits for an approval where one is required, and applies the fix exactly once.
+- In the `diagnose` stage you hand over the fix with the ledger tool **`propose_fix`**: the
+  `proposal_id` from your task, the **full new content** of each file you change, and a one-line commit
+  subject. If it answers `REJECTED`, correct the proposal and call it again.
+
 ## When to stop
 As soon as you have pushed the fix and commented (A), or opened the PR (B), stop and return
 the Report. Do not wait for CI or re-read the PR: the canary gate verifies the fix, not you.

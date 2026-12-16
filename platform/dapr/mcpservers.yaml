@@ -1,0 +1,73 @@
+# The MCP servers the workflow calls, as Dapr MCPServer resources.
+#
+# For each one the sidecar registers workflows named
+#   dapr.internal.mcp.<server>.CallTool.<tool>
+# and runs the MCP call itself. The investigation workflow calls them as child workflows
+# (ai-sre/workflow.py, mcp_call): the call is in the workflow history, it does not need the
+# ai-sre process to be up, and a server that is down comes back as an error result that the
+# workflow retries on a durable timer.
+#
+# The agent (AURA) keeps its own connections to the same servers for its reasoning; these
+# resources are for the calls that code makes: the seed calls before each stage, and every
+# GitHub write.
+apiVersion: dapr.io/v1alpha1
+kind: MCPServer
+metadata:
+  name: grafana
+  namespace: ai-sre
+spec:
+  catalog:
+    displayName: Grafana (read-only)
+    description: Prometheus and Loki for staging and prod. The mcp-grafana sidecar runs with --disable-write.
+  endpoint:
+    streamableHTTP:
+      url: http://localhost:8000/mcp
+      timeout: 20s
+scopes: [ai-sre]
+---
+apiVersion: dapr.io/v1alpha1
+kind: MCPServer
+metadata:
+  name: ledger
+  namespace: ai-sre
+spec:
+  catalog:
+    displayName: Release ledger
+    description: Canary verdicts per image and environment. Served by the ai-sre container.
+  endpoint:
+    streamableHTTP:
+      url: http://localhost:8080/ledger/mcp
+      timeout: 10s
+scopes: [ai-sre]
+---
+# GitHub: the only server the workflow writes to.
+# Guardrail 2, enforced by Dapr: before every call on this server the sidecar runs the
+# `github_policy` workflow (ai-sre/workflow.py). It allows four reads, and four writes only
+# when a recorded approval covers that exact plan: same repo, same branch, and for a push the
+# same file contents (the plan hash is recomputed from the arguments). Anything else,
+# merge_pull_request included, is answered with an error and never reaches GitHub.
+apiVersion: dapr.io/v1alpha1
+kind: MCPServer
+metadata:
+  name: github
+  namespace: ai-sre
+spec:
+  catalog:
+    displayName: GitHub (policy-gated)
+    description: Remote GitHub MCP server, fine-grained PAT scoped to this one repo.
+  endpoint:
+    streamableHTTP:
+      url: https://api.githubcopilot.com/mcp/
+      timeout: 30s
+      headers:
+      - name: Authorization            # "Bearer <PAT>", written by scripts/up.sh from ai-sre/.env
+        secretKeyRef: {name: ai-sre-mcp, key: githubAuthorization}
+      - name: X-MCP-Toolsets
+        value: repos,pull_requests,issues
+      auth:
+        secretStore: kubernetes
+  middleware:
+    beforeCallTool:
+    - workflow:
+        workflowName: github_policy
+scopes: [ai-sre]

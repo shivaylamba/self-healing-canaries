@@ -49,8 +49,8 @@ button.primary { background: var(--acc); color: #04121f; border-color: var(--acc
 .card h3 { margin: 12px 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--mut); font-weight: 600; }
 .badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: #222c40; color: var(--mut); }
 .badge.Healthy, .badge.Successful, .badge.passed, .badge.success, .badge.done, .badge.MERGED { background: #12351f; color: var(--ok); }
-.badge.Degraded, .badge.Failed, .badge.failed, .badge.failure, .badge.error, .badge.CLOSED { background: #3a1416; color: var(--bad); }
-.badge.Progressing, .badge.Running, .badge.running, .badge.in_progress, .badge.queued, .badge.OPEN { background: #3a2a0c; color: var(--warn); }
+.badge.Degraded, .badge.Failed, .badge.failed, .badge.failure, .badge.error, .badge.rejected, .badge.expired, .badge.CLOSED { background: #3a1416; color: var(--bad); }
+.badge.Progressing, .badge.Running, .badge.running, .badge.awaiting_approval, .badge.in_progress, .badge.queued, .badge.OPEN { background: #3a2a0c; color: var(--warn); }
 .badge.Paused, .badge.Inconclusive { background: #2b2440; color: var(--pur); }
 .envmeta { color: var(--mut); font-size: 12px; margin-top: 4px; }
 .envmeta b { color: var(--fg); font-weight: 600; }
@@ -147,7 +147,7 @@ const TOOLS = [
   ["fallback-pr1", "Fallback fix (PR 1)"], ["fallback-pr2", "Fallback fix (PR 2)"],
   ["status", "Status"], ["reset", "Reset demo + reopen PR"],
 ];
-const CONFIRM = { merge: "Merge the newest open PR? (this is the human-in-the-loop step)", reset: "Reset the demo? Closes all open PRs, restores main's apps/ and deploy/, clears the ledger, then reopens the feature PR (~5 min).", "fallback-pr1": "Push the prepared fix to the feature PR?", "fallback-pr2": "Open the prepared fallback PR?" };
+const CONFIRM = { approve: "Approve the AI SRE's plan? It then writes the fix to GitHub.", merge: "Merge the newest open PR? (this is the human-in-the-loop step)", reset: "Reset the demo? Closes all open PRs, restores main's apps/ and deploy/, clears the ledger, then reopens the feature PR (~5 min).", "fallback-pr1": "Push the prepared fix to the feature PR?", "fallback-pr2": "Open the prepared fallback PR?" };
 
 async function run(action) {
   if (CONFIRM[action] && !confirm(CONFIRM[action])) return;
@@ -241,7 +241,7 @@ function agentCard() {
       <b>Fix</b>${esc(rep.fix_summary)}
       <b>Action</b>${esc(rep.action)} ${rep.pr_url ? `· <a href="${esc(rep.pr_url)}" target="_blank">${esc(rep.pr_url.replace("https://github.com/", ""))}</a>` : ""} · confidence ${esc(rep.confidence)}</div>`
     : inv.error ? `<div class="report" style="color:var(--bad)">${esc(inv.error)}</div>` : "";
-  return `<h2>AI SRE <span class="badge ${inv.status}">${esc(inv.status)}</span>
+  return `<h2>AI SRE <span class="badge ${inv.status}">${esc(inv.status.replace("_", " "))}</span>
       <span class="mut" style="font-size:12px;font-weight:400;margin-left:auto">AURA · Kimi K3.1 Pro · Token Factory</span></h2>
     <div class="envmeta">investigating <span class="env-${ev.env}">${esc(ev.env)}</span> canary <code>${esc(ev.canaryHash)}</code> · <code>${esc((ev.image || "").split(":").pop())}</code>${ev.sourcePR ? ` · PR #${esc(ev.sourcePR)}` : ""} · started ${hhmm(inv.ts)}</div>
     <div class="feed" id="feed">${rows || `<p class="mut">thinking…</p>`}${report}</div>`;

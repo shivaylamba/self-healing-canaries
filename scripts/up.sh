@@ -3,7 +3,8 @@
 #   two kind clusters (staging, prod)
 #   per cluster: Envoy Gateway, Argo Rollouts (+ Gateway API plugin, notifications),
 #                OTel Collector, Prometheus, Loki, Jaeger
-#   staging only: Grafana (both envs), AI SRE (+ Grafana MCP), Argo CD (manages both)
+#   staging only: Grafana (both envs), AI SRE (+ Grafana MCP), Argo CD (manages both),
+#                 Dapr (the AI SRE's workflow engine, when AI_SRE_ENGINE=dapr in demo.env)
 source "$(dirname "$0")/lib.sh"
 need kind kubectl helm docker perl
 [[ -f "$ROOT/ai-sre/.env" ]] || die "create ai-sre/.env first (cp ai-sre/.env.example ai-sre/.env)"
@@ -62,8 +63,23 @@ kubectl "${k[@]}" -n observability create configmap grafana-dashboards \
 render "$ROOT/platform/grafana/grafana.yaml" | kubectl "${k[@]}" apply -f -
 kubectl "${k[@]}" -n observability rollout restart deploy/grafana >/dev/null
 
-say "[staging] AI SRE ($AI_SRE_IMAGE) + AURA ($AURA_IMAGE) on Nebius Token Factory"
 kubectl "${k[@]}" create namespace ai-sre --dry-run=client -o yaml | kubectl "${k[@]}" apply -f -
+export DAPR_ENABLED=false
+if [[ "$AI_SRE_ENGINE" == dapr ]]; then
+  say "[staging] Dapr $DAPR_VERSION: workflow engine + MCP servers for the AI SRE"
+  helm upgrade --install dapr dapr --repo https://dapr.github.io/helm-charts --version "$DAPR_VERSION" \
+    -n dapr-system --create-namespace --kube-context kind-staging --wait >/dev/null
+  # The github MCPServer sends "Authorization: Bearer <PAT>"; Dapr reads the whole header value from a Secret.
+  MCP_FILE=$(mktemp); chmod 600 "$MCP_FILE"
+  grep -E '^GITHUB_TOKEN=' "$ROOT/ai-sre/.env" | sed 's/^GITHUB_TOKEN=/githubAuthorization=Bearer /' > "$MCP_FILE"
+  kubectl "${k[@]}" -n ai-sre create secret generic ai-sre-mcp --from-env-file="$MCP_FILE" \
+    --dry-run=client -o yaml | kubectl "${k[@]}" apply -f - >/dev/null
+  rm -f "$MCP_FILE"
+  kubectl "${k[@]}" apply -f "$ROOT/platform/dapr/"
+  DAPR_ENABLED=true
+fi
+
+say "[staging] AI SRE ($AI_SRE_IMAGE, engine: $AI_SRE_ENGINE) + AURA ($AURA_IMAGE) on Nebius Token Factory"
 kubectl "${k[@]}" -n ai-sre create secret generic ai-sre-env --from-env-file="$ROOT/ai-sre/.env" \
   --dry-run=client -o yaml | kubectl "${k[@]}" apply -f -
 # AURA's config: aura.toml with the playbook as its system prompt. Secrets stay in ai-sre-env.

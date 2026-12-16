@@ -11,7 +11,7 @@ Demo time is about 12 minutes, split into two parts. Each beat lists the command
 | Rollouts UI, staging | `kubectl argo rollouts dashboard --context kind-staging` → http://localhost:3100 |
 | Rollouts UI, prod | `kubectl argo rollouts dashboard --context kind-prod -p 3101` → http://localhost:3101 |
 | Grafana | http://localhost:3000 → *Self-Healing Canaries* dashboard |
-| AI SRE ledger | http://localhost:8088 |
+| AI SRE ledger | http://localhost:8088 (with the Dapr engine: workflow stage, Approve / Reject, execution record) |
 | GitHub | the repo's Pull requests tab |
 | Argo CD (optional) | https://localhost:8443 |
 
@@ -27,7 +27,9 @@ Demo time is about 12 minutes, split into two parts. Each beat lists the command
 4. Run `cp ai-sre/.env.example ai-sre/.env` and fill in `NEBIUS_API_KEY` (Token Factory) and a **fine-grained PAT**. The PAT should cover only this repo, with
    Contents and Pull requests set to read/write.
 5. Run `scripts/protect-main.sh`. After this, a PR is required to change main.
-6. Run `scripts/up.sh`, which creates the two kind clusters and everything on them.
+6. Run `scripts/up.sh`, which creates the two kind clusters and everything on them. With `AI_SRE_ENGINE=dapr`
+   in `demo.env` (the default) it also installs Dapr on the staging cluster, and the `scn-ai-sre` image must be
+   built from a commit that has the workflow engine (re-run step 2, or `scripts/build-local.sh`).
 7. Run `scripts/demo/status.sh`. Both rollouts should be `Healthy` on `v1.0.0`, and the ledger should show `passed` for both envs.
 8. Run `scripts/demo/prepare.sh`. It tags `demo-baseline`, opens **PR #1** and waits for its image to build.
 9. **Rehearse the full run, then `scripts/demo/reset.sh` + `scripts/demo/prepare.sh`.** Do this at least 3 times.
@@ -91,7 +93,20 @@ On the ledger page, the same image `passed` in staging and `failed` in prod. Age
 - reads `deploy/overlays/*/loadgen.env` → *"staging never sends JPY"*
 - `create_branch` → `push_files` (code fix **and** JPY added to staging's profile) → `create_pull_request`
 
+**Dapr engine (`AI_SRE_ENGINE=dapr`, the default):** the steps look different. The agent's stages are read-only,
+it ends with `propose_fix`, and the investigation then shows **awaiting approval** with the plan (branch, files,
+plan hash). Nothing has been written to GitHub yet. Approve it:
+```bash
+scripts/demo/approve.sh          # or the Approve button on http://localhost:8088
+```
+`create_branch` → `push_files` → `create_pull_request` follow, each with a `policy: … → ALLOW` line from the
+Dapr hook. Open *execution record* on the investigation to show the chain: signal, diagnosis, plan, who approved,
+what was written. Optional, and worth rehearsing first: while it waits for approval, run
+`kubectl --context kind-staging -n ai-sre delete pod -l app=ai-sre`, wait for the pod, then approve. The
+investigation is still there.
+
 > **Fallback:** `scripts/demo/trigger-ai-sre.sh prod`, or `scripts/demo/fallback-fix.sh pr2`.
+> With the Dapr engine a re-trigger is safe at any point: a fix that is already on the branch is not pushed again.
 
 ### Beat 9: back through staging
 ```bash
@@ -115,6 +130,12 @@ scripts/demo/reset.sh && scripts/demo/prepare.sh
 ```
 
 ## Known gotchas
+- **The Dapr engine has not been rehearsed in the clusters yet.** See "What is not verified yet" in
+  [DURABLE-WORKFLOW.md](DURABLE-WORKFLOW.md). Until it has, `AI_SRE_ENGINE=inline` in `demo.env` (then
+  `scripts/up.sh`) is the path this runbook was rehearsed on.
+- **Dapr engine: the ledger and workflow state are on volumes**, so restarting the pod no longer clears them.
+  `scripts/demo/reset.sh` clears both. The `ai-sre` pod is `Running` only once its `daprd` sidecar has reached
+  all three MCP servers (GitHub's included); check `kubectl --context kind-staging -n ai-sre logs deploy/ai-sre -c daprd`.
 - **Argo CD vs Rollouts on HTTPRoute weights.** The Applications ignore `.spec.rules[].backendRefs[].weight`.
   If you remove that, self-heal fights the canary.
 - **No traffic means Inconclusive, not pass.** If the loadgen isn't running, the AnalysisRun pauses. Check

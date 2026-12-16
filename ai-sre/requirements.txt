@@ -3,3 +3,4 @@ uvicorn[standard]>=0.30
 httpx>=0.27
 mcp>=1.20,<2
 pydantic>=2.7
+dapr>=1.19,<1.20          # Dapr Workflow SDK (AI_SRE_ENGINE=dapr). Workflows are part of the core package since 1.18

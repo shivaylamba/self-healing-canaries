@@ -1,6 +1,9 @@
 # AI SRE in the staging (management) cluster.
 #   ai-sre       FastAPI: Rollouts webhook, SQLite release ledger (+ its MCP server at /ledger/mcp),
-#                HITL policy webhook (/hitl/policy), stage UI
+#                HITL policy webhook (/hitl/policy), stage UI. With AI_SRE_ENGINE=dapr it also hosts
+#                the Dapr Workflow worker: approvals (/approvals), execution record (/api/audit)
+#   daprd        injected by Dapr when AI_SRE_ENGINE=dapr (scripts/up.sh installs Dapr): the workflow
+#                engine and the MCPServer resources in platform/dapr/. Not present otherwise.
 #   aura         AURA (mezmo/aura) agent server on Nebius Token Factory, localhost:8090 only.
 #                Config: the aura-config ConfigMap (ai-sre/aura.toml + playbook.md)
 #   mcp-grafana  Grafana MCP server sidecar, read-only (--disable-write), localhost only
@@ -23,6 +26,11 @@ spec:
   template:
     metadata:
       labels: {app: ai-sre}
+      annotations:
+        # Ignored unless Dapr's sidecar injector is installed in the cluster.
+        dapr.io/enabled: "${DAPR_ENABLED}"
+        dapr.io/app-id: ai-sre
+        dapr.io/log-level: info
     spec:
       containers:
       - name: ai-sre
@@ -32,6 +40,8 @@ spec:
         - secretRef: {name: ai-sre-env}
         env:
         - {name: AURA_URL, value: "http://localhost:8090"}
+        - {name: AI_SRE_ENGINE, value: "${AI_SRE_ENGINE}"}                  # inline | dapr
+        - {name: AI_SRE_APPROVAL_ENVS, value: "${AI_SRE_APPROVAL_ENVS}"}    # envs whose fixes need a human approval
         ports:
         - containerPort: 8080
         readinessProbe:
@@ -63,10 +73,20 @@ spec:
         - {name: GRAFANA_USERNAME, value: admin}
         - {name: GRAFANA_PASSWORD, value: admin}
       volumes:
-      - name: data
-        emptyDir: {}
+      - name: data                # ledger + execution record: kept across pod restarts
+        persistentVolumeClaim: {claimName: ai-sre-ledger}
       - name: aura-config
         configMap: {name: aura-config}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ai-sre-ledger
+  namespace: ai-sre
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 1Gi}
 ---
 apiVersion: v1
 kind: Service

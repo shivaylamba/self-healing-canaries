@@ -12,6 +12,8 @@
 # ── Guardrail 2: every GitHub write is parked until our policy webhook answers ──
 # The webhook (ai-sre /hitl/policy) allows a write only when it targets a non-main
 # branch and touches no protected path; in dry-run mode it denies them all.
+# With AI_SRE_ENGINE=dapr it denies every one of them: the agent stages its fix with the
+# ledger's propose_fix tool, and the Dapr workflow does the writing (platform/dapr/).
 [hitl]
 require_approval = [
   "push_files",
@@ -63,8 +65,8 @@ nudge_last_turn = true
 # Not listed, so never exposed: merge_pull_request, delete_*, update_pull_request*,
 # fork_repository, create_repository, workflow and admin tools.
 mcp_filter = [
-  # ledger
-  "get_release_history", "compare_environments",
+  # ledger (propose_fix stages a fix for the Dapr workflow; it writes nothing to GitHub)
+  "get_release_history", "compare_environments", "propose_fix",
   # grafana (server already runs with --disable-write)
   "list_datasources", "query_prometheus", "list_prometheus_*", "query_loki_*", "list_loki_*",
   # github, read

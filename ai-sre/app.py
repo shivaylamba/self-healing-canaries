@@ -5,9 +5,16 @@
                         aborted   -> ledger "failed" + start an investigation
   POST /investigate     Manually (re)run an investigation for an event (fallback).
   POST /hitl/policy     AURA's HITL webhook: allow or deny each GitHub write (guardrail 2).
-  /ledger/mcp           The release ledger as an MCP server, for AURA.
+  /ledger/mcp           The release ledger as an MCP server, for AURA (and for Dapr).
   GET  /api/state       Ledger + investigations as JSON.
   GET  /                Live page for the stage: ledger and the agent's steps.
+
+AI_SRE_ENGINE picks how an investigation runs:
+  inline (default)      one asyncio task in this process. A restart loses it.
+  dapr                  a Dapr Workflow (workflow.py). Adds:
+  POST /approvals/{id}  a human approves or rejects the plan the workflow is waiting on
+  GET  /api/audit/{id}  the execution record: signals, decisions, approvals, actions
+  GET  /api/plan/{id}   the full remediation plan, file contents included
 """
 import asyncio
 import contextlib
@@ -22,13 +29,19 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from agent import DRY_RUN, GITHUB_REPO, MODEL, investigate
-from ledger import Ledger
+import policy
+from agent import DRY_RUN, ENGINE, GITHUB_REPO, MODEL, investigate
+from ledger import get_ledger
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("ai-sre")
 
-ledger = Ledger(os.environ.get("LEDGER_PATH", "/data/ledger.db"))
+ledger = get_ledger()
+wf = None
+if ENGINE == "dapr":
+    import workflow as wf      # needs the dapr package and, at run time, a Dapr sidecar
+# Optional shared secret for POST /approvals (header X-Approval-Token).
+APPROVAL_TOKEN = os.environ.get("AI_SRE_APPROVAL_TOKEN", "")
 
 # ── The release ledger as an MCP server (AURA connects to localhost:8080/ledger/mcp) ──
 ledger_mcp = FastMCP(
@@ -55,13 +68,35 @@ def compare_environments(image: str) -> str:
     return json.dumps({"image": image, "verdicts_by_env": summary, "rows": rows}, default=str)
 
 
+@ledger_mcp.tool()
+def propose_fix(proposal_id: str, files: list[dict[str, str]], commit_subject: str) -> str:
+    """Stage a code fix for review. This does NOT write to GitHub: the workflow applies the
+    staged files after a policy check and an approval.
+    proposal_id: the id given in your task. files: a list of {"path": repository-relative path,
+    "content": the FULL new content of that file}. commit_subject: one line.
+    Answers STAGED, or REJECTED with the reason; if rejected, correct the proposal and call again."""
+    inv = ledger.investigation_by_instance(proposal_id)
+    if not inv or inv["status"] != "running":
+        return "REJECTED: unknown proposal_id. Use the proposal_id from your task exactly."
+    if reason := policy.check_files(files):
+        ledger.add_step(inv["id"], {"kind": "thought", "text": f"policy: propose_fix → DENY {reason}"})
+        return f"REJECTED: {reason}"
+    clean = [{"path": f["path"], "content": f["content"]} for f in files]
+    ledger.save_proposal(proposal_id, clean, commit_subject)
+    return f"STAGED: {len(clean)} file(s). Nothing was written to GitHub. Now return your stage JSON."
+
+
 _ledger_app = ledger_mcp.streamable_http_app()
 
 
 @contextlib.asynccontextmanager
 async def lifespan(_app):
+    if wf:
+        wf.start_runtime()
     async with ledger_mcp.session_manager.run():
         yield
+    if wf:
+        wf.stop_runtime()
 
 
 app = FastAPI(title="AI SRE", lifespan=lifespan)
@@ -86,36 +121,17 @@ async def rollout_hook(req: Request):
 
     if ev["event"] == "aborted":
         ledger.record(ev, "failed")
-        return start(ev)
+        return await start(ev)
 
     return {"ignored": ev["event"]}
 
 
 # ── Guardrail 2: AURA's HITL webhook. Every GitHub write is parked until this answers. ──
-PROTECTED_BRANCHES = {"main", "master"}
-PROTECTED_PATHS = (".github/", "deploy/overlays/prod/", "demo/", "apps/payment/pspsandbox/")
-
-
 def _policy(tool: str, a: dict) -> str | None:
     """Return a denial reason, or None to allow."""
-    if DRY_RUN:
-        return "dry-run mode: GitHub writes are disabled"
-    repo = f"{a.get('owner', '')}/{a.get('repo', '')}"
-    if a.get("owner") and repo.lower() != GITHUB_REPO.lower():
-        return f"only {GITHUB_REPO} may be changed, not {repo}"
-    branch = a.get("branch") if tool != "create_pull_request" else a.get("head")
-    if tool in ("push_files", "create_or_update_file", "create_branch", "create_pull_request"):
-        if not branch:
-            return "a target branch is required"
-        if branch.split(":")[-1] in PROTECTED_BRANCHES:
-            return f"writes to {branch} are not allowed; push to a PR branch"
-    paths = [f.get("path", "") for f in a.get("files", []) if isinstance(f, dict)]
-    if a.get("path"):
-        paths.append(a["path"])
-    for path in paths:
-        if path.lstrip("/").startswith(PROTECTED_PATHS):
-            return f"{path} is a protected path"
-    return None
+    if wf:
+        return "workflow engine: stage the fix with propose_fix; the workflow writes after approval"
+    return policy.check_write(tool, a, github_repo=GITHUB_REPO, dry_run=DRY_RUN)
 
 
 @app.post("/hitl/policy")
@@ -146,10 +162,12 @@ async def hitl_policy(req: Request):
 async def manual(req: Request):
     ev = await req.json()
     ev.setdefault("event", "aborted")
-    return start(ev, force=True)
+    return await start(ev, force=True)
 
 
-def start(ev: dict, force: bool = False) -> dict:
+async def start(ev: dict, force: bool = False):
+    if wf:
+        return await start_workflow(ev, force)
     # Idempotency: Rollouts can re-send; one investigation per (env, image) per 30 min.
     if not force and (prior := ledger.recent_investigation(ev["env"], ev["image"])):
         log.info("  skip: investigation #%s already covers %s/%s", prior["id"], ev["env"], ev["image"])
@@ -159,6 +177,120 @@ def start(ev: dict, force: bool = False) -> dict:
     _tasks.add(t)
     t.add_done_callback(_tasks.discard)
     return {"investigation": inv_id}
+
+
+async def start_workflow(ev: dict, force: bool):
+    """Dapr engine: one workflow instance per (env, image, canary hash).
+
+    The ledger answers "is this canary already covered" and the deterministic instance id
+    is the backstop: Dapr itself will not run a second instance under a live id.
+    """
+    key = wf.dedupe_key(ev)
+    prior = ledger.investigations_for_key(key)
+    live = [p for p in prior if p["status"] in ("running", "awaiting_approval", "done")]
+    if live and not force:
+        log.info("  skip: workflow %s already covers %s", live[-1]["instance_id"], key)
+        return {"skipped": live[-1]["id"], "instance": live[-1]["instance_id"]}
+    instance_id = wf.instance_id_for(ev, attempt=len(prior))
+    # No await between the check above and this insert: two notifications cannot both pass.
+    inv_id = ledger.start_investigation(ev, engine="dapr", instance_id=instance_id, dedupe_key=key)
+    try:
+        existing = await asyncio.wait_for(asyncio.to_thread(wf.state, instance_id), timeout=15)
+        if existing and existing["runtime_status"] in ("RUNNING", "PENDING", "SUSPENDED", "COMPLETED"):
+            ledger.update_investigation(inv_id, status="skipped",
+                                        error=f"workflow {instance_id} already exists in Dapr ({existing['runtime_status']})")
+            return {"skipped": inv_id, "instance": instance_id}
+        await asyncio.wait_for(asyncio.to_thread(wf.schedule, instance_id, inv_id, ev), timeout=15)
+    except Exception as e:  # noqa: BLE001 - the sidecar is not reachable; say so
+        log.exception("✘ could not schedule workflow %s", instance_id)
+        ledger.update_investigation(inv_id, status="error", error=f"could not schedule the workflow: {type(e).__name__}: {e}")
+        return JSONResponse({"error": "workflow engine unavailable", "investigation": inv_id}, status_code=503)
+    log.info("▶ investigation #%d: workflow %s", inv_id, instance_id)
+    return {"investigation": inv_id, "instance": instance_id}
+
+
+# ── Dapr engine: human approval, plan, execution record ─────────────────────────
+_DECISIONS = {"approve": "approved", "approved": "approved", "reject": "rejected", "rejected": "rejected"}
+
+
+@app.post("/approvals/{instance_id}")
+async def approve(instance_id: str, req: Request):
+    """Approve or reject the plan a workflow is waiting on.
+    Body: {"decision": "approve" | "reject", "approver": name, "plan_hash": the hash shown, "reason"?}"""
+    if not wf:
+        return JSONResponse({"error": "approvals need AI_SRE_ENGINE=dapr"}, status_code=404)
+    if APPROVAL_TOKEN and req.headers.get("x-approval-token") != APPROVAL_TOKEN:
+        return JSONResponse({"error": "missing or wrong X-Approval-Token"}, status_code=403)
+    body = await req.json()
+    decision = _DECISIONS.get(str(body.get("decision", "")).lower())
+    approver = str(body.get("approver") or "").strip()
+    if not decision or not approver:
+        return JSONResponse({"error": "decision (approve|reject) and approver are required"}, status_code=400)
+    inv = ledger.investigation_by_instance(instance_id)
+    if not inv:
+        return JSONResponse({"error": "no such investigation"}, status_code=404)
+    plan = inv["plan"]
+    if inv["status"] != "awaiting_approval" or not plan:
+        return JSONResponse({"error": f"investigation is {inv['status']}, not awaiting approval"}, status_code=409)
+    if body.get("plan_hash") != plan["plan_hash"]:
+        return JSONResponse({"error": "plan_hash does not match the plan awaiting approval",
+                             "awaiting": plan["plan_hash"]}, status_code=409)
+    data = {"decision": decision, "approver": approver, "reason": body.get("reason"), "instance_id": instance_id,
+            **{k: plan[k] for k in ("plan_hash", "repo", "mode", "branch", "base", "pr_number")}}
+    fresh = ledger.audit_append(instance_id, "approval:human", "approval", f"human:{approver}",
+                                f"{decision} by {approver}", data)
+    if not fresh:   # already decided: the first decision stands, and is delivered again if it got lost
+        recorded = next(e["data"] for e in ledger.audit_entries(instance_id) if e["key"] == "approval:human")
+        if recorded["decision"] != decision:
+            return JSONResponse({"error": f"already {recorded['decision']} by {recorded['approver']}"}, status_code=409)
+        data = recorded
+    try:
+        await asyncio.wait_for(asyncio.to_thread(wf.raise_approval, instance_id, data), timeout=15)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": f"recorded, but not delivered to the workflow yet ({type(e).__name__}); "
+                                      "send it again"}, status_code=503)
+    log.info("  ✍ %s by %s for %s (plan %s)", decision, approver, instance_id, plan["plan_hash"][:12])
+    return {"recorded": decision, "instance": instance_id, "plan_hash": plan["plan_hash"]}
+
+
+@app.get("/api/plan/{instance_id}")
+def plan(instance_id: str):
+    inv = ledger.investigation_by_instance(instance_id)
+    if not inv or not inv["plan"]:
+        return JSONResponse({"error": "no plan for this investigation"}, status_code=404)
+    return {"status": inv["status"], "plan": inv["plan"]}
+
+
+@app.get("/api/audit/{instance_id}")
+async def audit(instance_id: str):
+    """The execution record of one investigation, with its integrity checks."""
+    entries = ledger.audit_entries(instance_id)
+    if not entries:
+        return JSONResponse({"error": "no record for this instance"}, status_code=404)
+    approved = [e["data"]["plan_hash"] for e in entries
+                if e["kind"] == "approval" and e["data"].get("decision") == "approved"]
+    applied = [e["data"].get("plan_hash") for e in entries
+               if e["kind"] == "action" and not e["data"].get("skipped")]
+    out = {
+        "instance_id": instance_id,
+        "chain": ledger.audit_verify(instance_id),
+        "checks": {
+            "approved_plan_hash": approved[-1] if approved else None,
+            "applied_plan_hash": applied[-1] if applied else None,
+            # every write that happened was for a plan that had been approved
+            "applied_matches_approved": all(h in approved for h in applied),
+        },
+        "entries": entries,
+    }
+    if wf:
+        try:
+            out["workflow"] = {
+                "state": await asyncio.wait_for(asyncio.to_thread(wf.state, instance_id), timeout=10),
+                "history": await asyncio.wait_for(asyncio.to_thread(wf.history, instance_id), timeout=10),
+            }
+        except Exception as e:  # noqa: BLE001
+            out["workflow"] = {"error": f"{type(e).__name__}: {e}"}
+    return out
 
 
 async def run(inv_id: int, ev: dict):
@@ -186,12 +318,13 @@ async def run(inv_id: int, ev: dict):
 
 @app.get("/api/state")
 def state():
-    return {"releases": ledger.releases(), "investigations": ledger.investigations()}
+    return {"engine": ENGINE, "releases": ledger.releases(), "investigations": ledger.investigations()}
 
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True}
+    # Deliberately not tied to the sidecar: the sidecar waits for this process's ledger MCP endpoint.
+    return {"ok": True, "engine": ENGINE, "workflow_worker": wf.runtime_ready() if wf else None}
 
 
 # ── Stage UI ────────────────────────────────────────────────────────────────
@@ -236,16 +369,33 @@ def index():
                 f"<p><b>{_e(rep['action'])}</b> · {pr} · confidence {_e(rep['confidence'])}</p></div>"
             )
         if inv["error"]:
-            rep_html = f"<div class='report err'>{_e(inv['error'])}</div>"
+            rep_html += f"<div class='report err'>{_e(inv['error'])}</div>"
         ev = inv["event"]
+        iid, wf_html = inv.get("instance_id"), ""
+        if iid:
+            wf_html = (f"<div class=wf>Dapr workflow <code>{_e(iid)}</code> · stage <b>{_e(inv.get('stage') or 'starting')}</b>"
+                       f" · <a href='/api/audit/{_e(iid)}' target=_blank>execution record</a></div>")
+        plan = inv.get("plan")
+        if plan and inv["status"] == "awaiting_approval":
+            files = "".join(f"<li><code>{_e(f['path'])}</code> ({len(f['content'])} chars)</li>" for f in plan["files"])
+            target = (f"PR #{_e(plan['pr_number'])} branch <code>{_e(plan['branch'])}</code>" if plan["mode"] == "pr"
+                      else f"new branch <code>{_e(plan['branch'])}</code> → pull request into <code>{_e(plan['base'])}</code>")
+            wf_html += (
+                f"<div class=approval><h4>Waiting for approval</h4><p>{_e(plan['title'])}</p><p>{target}</p><ul>{files}</ul>"
+                f"<p class=muted>plan <code>{_e(plan['plan_hash'][:16])}</code> · "
+                f"<a href='/api/plan/{_e(iid)}' target=_blank>full plan</a></p>"
+                f"<button class=ok onclick=\"decide('{_e(iid)}','{_e(plan['plan_hash'])}','approve')\">Approve</button> "
+                f"<button class=bad onclick=\"decide('{_e(iid)}','{_e(plan['plan_hash'])}','reject')\">Reject</button></div>"
+            )
         invs.append(
-            f"<section class=inv><header><span class='status {inv['status']}'>{_e(inv['status'])}</span> "
+            f"<section class=inv><header><span class='status {inv['status']}'>{_e(inv['status'].replace('_', ' '))}</span> "
             f"#{inv['id']} · <span class='env {ev['env']}'>{_e(ev['env'])}</span> canary "
             f"<code>{_e(ev.get('canaryHash'))}</code> · <code>{_e(ev['image'].split('/')[-1])}</code> · {_t(inv['ts'])}</header>"
-            f"<ol class=steps>{steps}</ol>{rep_html}</section>"
+            f"{wf_html}<ol class=steps>{steps}</ol>{rep_html}</section>"
         )
 
     mode = "DRY RUN (diagnose only)" if DRY_RUN else "live (opens PRs; humans merge)"
+    engine = "durable: Dapr Workflow" if wf else "engine: inline"
     return f"""<!doctype html><html><head><meta charset=utf-8><meta http-equiv=refresh content=3>
 <title>AI SRE</title><style>
 :root{{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--card:#161b22;--bd:#30363d;--ok:#3fb950;--bad:#f85149;--acc:#58a6ff;--warn:#d29922}}
@@ -255,14 +405,32 @@ h1{{margin:0 0 4px;font-size:22px}} .muted{{color:var(--mut)}} code{{font:13px u
 .card{{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px;overflow:auto}}
 table{{width:100%;border-collapse:collapse}} td,th{{padding:6px 8px;border-bottom:1px solid var(--bd);text-align:left;font-size:14px}}
 .env{{padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600}} .env.staging{{background:#1f6feb33;color:var(--acc)}} .env.prod{{background:#d2992233;color:var(--warn)}}
-.v.passed,.status.done{{color:var(--ok);font-weight:700}} .v.failed,.status.error{{color:var(--bad);font-weight:700}} .status.running{{color:var(--warn);font-weight:700}}
+.v.passed,.status.done{{color:var(--ok);font-weight:700}} .v.failed,.status.error,.status.rejected,.status.expired{{color:var(--bad);font-weight:700}} .status.running,.status.awaiting_approval{{color:var(--warn);font-weight:700}} .status.skipped{{color:var(--mut)}}
+.wf{{font-size:12px;color:var(--mut);margin-bottom:8px}} .approval{{border:1px solid var(--warn);border-radius:8px;padding:10px 12px;margin:8px 0}} .approval h4{{margin:0 0 4px;color:var(--warn)}} .approval p,.approval ul{{margin:4px 0}}
+button{{font:600 13px ui-sans-serif,system-ui;padding:6px 14px;border-radius:6px;border:1px solid var(--bd);background:var(--card);color:var(--fg);cursor:pointer}} button.ok{{border-color:var(--ok);color:var(--ok)}} button.bad{{border-color:var(--bad);color:var(--bad)}}
 .inv{{border:1px solid var(--bd);border-radius:8px;padding:12px;margin-bottom:14px}} .inv header{{font-weight:600;margin-bottom:8px}}
 .steps{{margin:0;padding-left:20px;font-size:13px}} .steps li{{margin:3px 0}} .steps li.thought{{color:var(--mut)}} .ts{{color:var(--mut);font-size:11px}}
 .report{{margin-top:10px;border-top:1px dashed var(--bd);padding-top:8px}} .report h4{{margin:8px 0 2px;color:var(--acc);font-size:13px;text-transform:uppercase}}
 .report p{{margin:2px 0}} .err{{color:var(--bad)}} a{{color:var(--acc)}}
 @media(max-width:900px){{.grid{{grid-template-columns:1fr}}}}
-</style></head><body>
-<h1>AI SRE</h1><div class=muted>Triggered by Argo Rollouts notifications · AURA on Nebius Token Factory · {_e(MODEL)} · {mode}</div>
+</style><script>
+async function decide(instance, planHash, decision) {{
+  let who = localStorage.getItem("approver") || prompt("Approving as (your name):");
+  if (!who) return;
+  localStorage.setItem("approver", who);
+  const headers = {{"Content-Type": "application/json"}};
+  if ({json.dumps(bool(APPROVAL_TOKEN))}) {{
+    const t = sessionStorage.getItem("approvalToken") || prompt("Approval token:");
+    if (!t) return;
+    sessionStorage.setItem("approvalToken", t); headers["X-Approval-Token"] = t;
+  }}
+  const r = await fetch("/approvals/" + instance, {{method: "POST", headers,
+    body: JSON.stringify({{decision, approver: who, plan_hash: planHash}})}});
+  if (!r.ok) {{ sessionStorage.removeItem("approvalToken"); alert((await r.json()).error || r.status); }}
+  location.reload();
+}}
+</script></head><body>
+<h1>AI SRE</h1><div class=muted>Triggered by Argo Rollouts notifications · AURA on Nebius Token Factory · {_e(MODEL)} · {mode} · {engine}</div>
 <div class=grid>
 <div class=card><h3>Release ledger</h3><table><tr><th>time</th><th>env</th><th>image</th><th>hash</th><th>PR</th><th>verdict</th></tr>{rel_rows}</table></div>
 <div class=card><h3>Investigations</h3>{''.join(invs) or "<p class=muted>Waiting for an aborted rollout…</p>"}</div>

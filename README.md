@@ -38,8 +38,10 @@ This talk follows up KubeCon India's *"From Flaky Builds to Self-Healing Deploym
 ```
 apps/           Go services (payment, inventory, loadgen). Plain OTel SDK, no build identity
 deploy/         kustomize base + staging/prod overlays (what Argo CD syncs)
-platform/       kind configs, Gateway API, Rollouts plugin + notifications, OTel/Prom/Loki/Jaeger, Grafana, Argo CD
-ai-sre/         FastAPI webhook + release ledger (MCP) + HITL policy; AURA agent config (aura.toml) + playbook
+platform/       kind configs, Gateway API, Rollouts plugin + notifications, OTel/Prom/Loki/Jaeger, Grafana, Argo CD,
+                Dapr resources (workflow state store, MCPServers)
+ai-sre/         FastAPI webhook + release ledger (MCP) + policy; the investigation as a Dapr Workflow (workflow.py);
+                AURA agent config (aura.toml) + playbook; tests/ and bench/ (failure benchmark)
 .github/        pr-image.yml (build once, promote via overlays), release.yml (bootstrap images), ci.yml
 scripts/        up.sh, down.sh, build-local.sh, protect-main.sh, demo/*
 demo/           PR #1 contents (the two latent bugs) + known-good fallback fixes
@@ -77,6 +79,21 @@ the model (Kimi K3.1 Pro on Nebius Token Factory, via its OpenAI-compatible API)
 The `ai-sre` container receives the Rollouts notification, hands it to AURA, and streams AURA's tool calls to the stage UI.
 Change the model with `AI_SRE_MODEL` in `ai-sre/.env`.
 
+## Durable execution: the investigation is a Dapr Workflow
+
+With `AI_SRE_ENGINE=dapr` (the default in `demo.env`) the notification starts a
+[Dapr Workflow](ai-sre/workflow.py) instead of an in-process task: metrics, git history and business impact
+in parallel, then diagnosis, a policy check, an approval where policy asks for one, and the GitHub writes.
+A pod restart continues the investigation where it was. An MCP server that is down is retried on durable
+timers. The agent no longer writes to GitHub: it stages a fix, and the workflow applies it at most once,
+through a Dapr `MCPServer` whose hook refuses any write that no recorded approval covers.
+`GET /api/audit/<instance>` returns the record of what was seen, decided, approved and done.
+
+[docs/DURABLE-WORKFLOW.md](docs/DURABLE-WORKFLOW.md) has the design, the failure benchmark
+(`python ai-sre/bench/bench.py`, no cluster needed) and what is not verified yet: this path has been
+exercised against a real Dapr sidecar with stand-ins for the model and the MCP servers, not yet in the
+clusters with the real ones. `AI_SRE_ENGINE=inline` is the original behaviour.
+
 ## Safety model for the agent
 
 1. **Tool filter**: AURA's `mcp_filter` exposes only read tools plus five GitHub writes. Merge, delete and branch-update tools are never exposed. Grafana MCP runs with `--disable-write`.
@@ -87,3 +104,8 @@ Change the model with `AI_SRE_MODEL` in `ai-sre/.env`.
 6. **Human merge**: the merge is the promotion.
 
 The agent has no Kubernetes credentials. Telemetry is treated as untrusted input.
+
+With the Dapr engine, 1 and 2 get stricter: the agent has no GitHub write tool that works (it stages a fix
+with `propose_fix`), and the policy runs as a hook inside Dapr on every GitHub call the workflow makes, where
+it also requires a recorded approval of the exact files being pushed. Fixes for prod wait for a human
+approval before anything is written (`AI_SRE_APPROVAL_ENVS`).

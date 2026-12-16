@@ -1,0 +1,18 @@
+# At startup the sidecar connects to every MCPServer to discover its tools, and by default
+# gives up after about 3 seconds. Two of those servers are containers in the same pod
+# (mcp-grafana, and the ledger served by ai-sre itself), which may still be starting. This
+# lets the sidecar keep trying for a minute before it exits and Kubernetes restarts it.
+apiVersion: dapr.io/v1alpha1
+kind: Resiliency
+metadata:
+  name: ai-sre-startup
+  namespace: ai-sre
+spec:
+  policies:
+    retries:
+      DaprBuiltInInitializationRetries:
+        policy: constant
+        duration: 2s
+        maxRetries: 30
+  targets: {}     # required by the CRD; this resource only overrides the built-in startup policy
+scopes: [ai-sre]

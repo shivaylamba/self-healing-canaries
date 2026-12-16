@@ -1,0 +1,65 @@
+# Where Dapr keeps workflow state: every investigation's history (stage results, the plan,
+# the approval, each GitHub call) lives here, outside the ai-sre pod. That is what lets a
+# restarted pod continue an investigation instead of losing it.
+# One Redis with append-only persistence is enough for a demo. For anything real, point the
+# Component at a managed store (PostgreSQL, Redis with replicas, ...): nothing else changes.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: workflow-state
+  namespace: ai-sre
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 1Gi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workflow-state
+  namespace: ai-sre
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: workflow-state}
+  template:
+    metadata:
+      labels: {app: workflow-state}
+    spec:
+      containers:
+      - name: redis
+        image: redis:7-alpine
+        args: ["--appendonly", "yes", "--save", ""]
+        ports:
+        - containerPort: 6379
+        readinessProbe:
+          exec: {command: [redis-cli, ping]}
+        volumeMounts:
+        - {name: data, mountPath: /data}
+      volumes:
+      - name: data
+        persistentVolumeClaim: {claimName: workflow-state}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: workflow-state
+  namespace: ai-sre
+spec:
+  selector: {app: workflow-state}
+  ports:
+  - {port: 6379, targetPort: 6379}
+---
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: ai-sre-workflow-state
+  namespace: ai-sre
+spec:
+  type: state.redis
+  version: v1
+  metadata:
+  - {name: redisHost, value: "workflow-state.ai-sre.svc:6379"}
+  - {name: actorStateStore, value: "true"}     # Dapr Workflow runs on actors
+scopes: [ai-sre]

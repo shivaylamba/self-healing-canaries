@@ -218,6 +218,8 @@ def story(ledger, investigations, prs, ro):
     nxt = None
     if current == "stage1" and feat and feat["ci"] == "success":
         nxt = {"action": "deploy-feature", "label": f"Deploy feature PR #{feat_n} to staging"}
+    elif current in ("agent1", "agent2") and ((i1 if current == "agent1" else i2) or {}).get("status") == "awaiting_approval":
+        nxt = {"action": "approve", "label": "Approve the AI SRE's plan"}   # Dapr engine: AI_SRE_APPROVAL_ENVS
     elif current == "merge1":
         nxt = {"action": "merge", "label": f"Merge PR #{feat_n} → prod"}
     elif current == "pass2" and agent and ro["staging"].get("sourcePR") != agent_n:
@@ -265,6 +267,7 @@ ACTIONS = {
     "deploy-feature": [D + "deploy-pr-to-staging.sh", PR1_BRANCH],
     "deploy-latest": [D + "deploy-pr-to-staging.sh"],
     "merge": [D + "merge.sh"],
+    "approve": [D + "approve.sh"],
     "trigger-staging": [D + "trigger-ai-sre.sh", "staging"],
     "trigger-prod": [D + "trigger-ai-sre.sh", "prod"],
     "retry-staging": ["kubectl", "argo", "rollouts", "--context", "kind-staging", "-n", "payments", "retry", "rollout", "payment"],

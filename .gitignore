@@ -9,3 +9,5 @@ slides/.slidev/
 ai-sre/.aura-rendered.toml
 .demo-ui.pid
 .demo-ui.log
+ai-sre/bench/results.json
+.pytest_cache/

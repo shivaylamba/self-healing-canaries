@@ -2,9 +2,14 @@
 
 This module no longer runs an agent loop itself. AURA does, in the `aura` sidecar
 (config: aura.toml): the model, the MCP servers (Grafana, GitHub, release ledger),
-the tool allowlist and the HITL policy gate all live there. Here we send AURA the
-rollout notification over its OpenAI-compatible API and stream its tool calls to
-the stage UI.
+the tool allowlist and the HITL policy gate all live there. Here we send AURA a
+prompt over its OpenAI-compatible API and stream its tool calls to the stage UI.
+
+Two callers:
+  - the inline engine sends the whole rollout notification once (`investigate`);
+  - the Dapr workflow engine sends one prompt per stage (`run_aura`, see stages.py),
+    and in that mode the agent has no GitHub write at all: it stages a fix with
+    propose_fix, and the workflow applies it after policy and approval.
 
 What it CAN do:   read telemetry (Grafana MCP, read-only), read code and history
                   (GitHub MCP), push a fix commit to a PR branch or open a new PR.
@@ -28,6 +33,9 @@ AURA_URL = os.environ.get("AURA_URL", "http://localhost:8090")
 MODEL = os.environ.get("AI_SRE_MODEL", "moonshotai/Kimi-K3.1-Pro")
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "shivaylamba/self-healing-canaries")
 DRY_RUN = os.environ.get("AI_SRE_DRY_RUN", "false").lower() == "true"
+# inline: one in-process task per investigation (the original).
+# dapr:   a Dapr Workflow per investigation (workflow.py). Survives a restart.
+ENGINE = os.environ.get("AI_SRE_ENGINE", "inline").lower()
 
 
 class Report(BaseModel):
@@ -68,12 +76,12 @@ def task_prompt(ev: dict) -> str:
     )
 
 
-async def investigate(ev: dict, ledger: Ledger, on_step: Callable[[dict], Awaitable[None] | None]) -> Report:
-    """Run one investigation through AURA and return the parsed Report."""
+async def run_aura(prompt: str, on_step: Callable[[dict], Awaitable[None] | None]) -> str:
+    """Send one prompt to AURA, stream its tool calls to `on_step`, return its final text."""
     body = {
         "model": "ai-sre",
         "stream": True,
-        "messages": [{"role": "user", "content": task_prompt(ev)}],
+        "messages": [{"role": "user", "content": prompt}],
     }
     text: list[str] = []
     timeout = httpx.Timeout(connect=10, read=300, write=30, pool=10)
@@ -97,8 +105,12 @@ async def investigate(ev: dict, ledger: Ledger, on_step: Callable[[dict], Awaita
                 except json.JSONDecodeError:
                     continue
                 await _handle(event, payload, text, on_step)
+    return "".join(text)
 
-    final = "".join(text)
+
+async def investigate(ev: dict, ledger: Ledger, on_step: Callable[[dict], Awaitable[None] | None]) -> Report:
+    """Inline engine: run one whole investigation through AURA and return the parsed Report."""
+    final = await run_aura(task_prompt(ev), on_step)
     report = parse_report(final)
     if report is None:
         raise ValueError("AURA finished without a parseable Report. Last output: " + final[-400:])
@@ -125,15 +137,28 @@ async def _handle(event: str | None, p: dict, text: list[str], on_step) -> None:
 _JSON_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 
 
+def json_candidates(final: str) -> list[dict]:
+    """Every JSON object in AURA's final message, in order: fenced blocks, else the outermost braces."""
+    raws = _JSON_BLOCK.findall(final)
+    if not raws and "{" in final and "}" in final:
+        raws = [final[final.index("{"): final.rindex("}") + 1]]
+    out = []
+    for raw in raws:
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
 def parse_report(final: str) -> Report | None:
     """The last JSON object in AURA's final message that validates as a Report."""
-    candidates = _JSON_BLOCK.findall(final)
-    if not candidates and "{" in final:
-        candidates = [final[final.index("{"): final.rindex("}") + 1]]
-    for raw in reversed(candidates):
+    for obj in reversed(json_candidates(final)):
         try:
-            return Report.model_validate(json.loads(raw))
-        except (json.JSONDecodeError, ValidationError):
+            return Report.model_validate(obj)
+        except ValidationError:
             continue
     return None
 
